@@ -5,7 +5,14 @@ from __future__ import annotations
 import sys
 from types import SimpleNamespace
 
-from fms_scoring.env import get_setting, load_env_config, load_env_file, secret
+from fms_scoring.env import (
+    get_setting,
+    load_env_config,
+    load_env_file,
+    secret,
+    secret_key_names,
+    setting_source,
+)
 
 
 def write_env(tmp_path, body: str):
@@ -146,3 +153,51 @@ def test_no_redirect_uri_means_the_desktop_flow(tmp_path, monkeypatch):
     monkeypatch.delenv("FMS_REDIRECT_URI", raising=False)
     config = load_env_config(write_env(tmp_path, "FMS_INDEX_SHEET=abc"))
     assert not config.use_web_flow
+
+
+# -- diagnosing a host that reads as unconfigured ---------------------------
+
+
+class _SectionedSecrets:
+    """Secrets pasted under a [section] heading, as TOML invites."""
+
+    def __init__(self, section, values):
+        self._values = {section: values}
+
+    def get(self, key):
+        return self._values.get(key)
+
+    def values(self):
+        return self._values.values()
+
+    def items(self):
+        return self._values.items()
+
+
+def test_a_secret_nested_under_a_section_is_still_found(monkeypatch):
+    """Otherwise the app calls a value missing while it sits in plain sight."""
+    _install_fake_streamlit(
+        monkeypatch, _SectionedSecrets("google", {"GOOGLE_OAUTH_CLIENT_ID": "abc"})
+    )
+    assert secret("GOOGLE_OAUTH_CLIENT_ID") == "abc"
+
+
+def test_secret_key_names_report_nesting(monkeypatch):
+    _install_fake_streamlit(
+        monkeypatch, _SectionedSecrets("google", {"GOOGLE_OAUTH_CLIENT_ID": "abc"})
+    )
+    assert secret_key_names() == ["google", "google.GOOGLE_OAUTH_CLIENT_ID"]
+
+
+def test_setting_source_names_the_source_not_the_value(monkeypatch):
+    _install_fake_streamlit(monkeypatch, _FakeSecrets({"GOOGLE_OAUTH_CLIENT_SECRET": "shh"}))
+    monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_SECRET", raising=False)
+    source = setting_source("GOOGLE_OAUTH_CLIENT_SECRET")
+    assert source == "secrets"
+    assert "shh" not in source
+
+
+def test_setting_source_is_empty_when_nothing_is_configured(monkeypatch):
+    _install_fake_streamlit(monkeypatch, _FakeSecrets({}))
+    monkeypatch.delenv("FMS_REDIRECT_URI", raising=False)
+    assert setting_source("FMS_REDIRECT_URI") == ""

@@ -50,7 +50,14 @@ from .auth import (
     sign_out,
     web_authorization_url,
 )
-from .env import load_env_config
+from .env import (
+    SETTING_KEYS,
+    load_env_config,
+    load_env_file,
+    secret_key_names,
+    secrets_store,
+    setting_source,
+)
 from .export import timestamped_name, to_csv_bytes, to_excel_bytes
 from .fetcher import FetchError, FMSDataFetcher, extract_sheet_id, sheet_url
 from .logging_setup import setup_logging
@@ -387,6 +394,54 @@ def _initial_config(env) -> AppConfig:
 # --------------------------------------------------------------------------
 
 
+def render_config_sources() -> None:
+    """What the app can actually see, and where each setting came from.
+
+    "No OAuth client found" on a host is nearly always one of three things: the
+    secrets were never saved, a key is misspelled, or they were pasted under a
+    `[section]` heading. None of those are distinguishable from the message
+    alone, so this lays the keys the app looked for beside the ones the store
+    actually holds. Sources and names only - never a value.
+    """
+    env_values = load_env_file()
+    found = [(key, setting_source(key, env_values)) for key in SETTING_KEYS]
+
+    st.caption("What this app can see")
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {"Setting": key, "Read from": source or "- not set -"}
+                for key, source in found
+            ]
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    if secrets_store() is None:
+        st.warning(
+            "No secret store is reachable. On a host, add the settings under "
+            "the app's **Settings -> Secrets**, then reboot the app."
+        )
+    else:
+        names = secret_key_names()
+        st.caption(
+            "Keys in the secret store: "
+            + (", ".join(f"`{name}`" for name in names) if names else "(none)")
+        )
+        st.caption(
+            "A name shown as `section.key` is nested under a heading. Those are "
+            "read too, but a flat list is easier to keep right."
+        )
+
+    if st.button("Re-read configuration", use_container_width=True):
+        # Settings are read once per session. Without this, saving a secret
+        # means guessing whether the app has picked it up yet.
+        st.session_state.env = load_env_config()
+        _forget_authorization_url()
+        st.rerun()
+
+
 def render_auth_panel() -> AuthStatus:
     """Google sign-in status and controls."""
     auth = current_auth()
@@ -421,6 +476,7 @@ def render_auth_panel() -> AuthStatus:
                 "Then, under **OAuth consent screen → Audience**, either "
                 "set the app to **Internal** or add each person as a test user."
             )
+        render_config_sources()
         return auth
 
     if auth.is_web:

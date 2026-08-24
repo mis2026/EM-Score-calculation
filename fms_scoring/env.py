@@ -70,8 +70,8 @@ def load_env_file(path: str | os.PathLike = ENV_FILE) -> Dict[str, str]:
     return values
 
 
-def secret(key: str) -> str:
-    """Read one key from `st.secrets`, or "" if there is nothing to read.
+def secrets_store():
+    """The host's secret store, or None when there is not one.
 
     Streamlit is imported lazily and every failure is swallowed on purpose:
     this module is used by scripts and tests that never start Streamlit, and
@@ -82,9 +82,49 @@ def secret(key: str) -> str:
     try:
         import streamlit as st
 
-        value = st.secrets.get(key)
+        # Touch it, so an unreachable store is reported as absent rather than
+        # blowing up at the first read.
+        st.secrets.get("")
+        return st.secrets
     except Exception:  # noqa: BLE001 - any failure means "not configured"
+        return None
+
+
+def _from_a_section(store, key: str):
+    """Look one level into `[section]` headings.
+
+    Secrets are pasted by hand into a web form, and TOML makes it natural to
+    group them under a heading. That nests the keys, where a flat read finds
+    nothing - and the app would say "not configured" about a value plainly
+    visible in the box the operator just typed it into.
+    """
+    try:
+        values = list(store.values())
+    except Exception:  # noqa: BLE001
+        return None
+    for value in values:
+        if not hasattr(value, "get"):
+            continue
+        try:
+            found = value.get(key)
+        except Exception:  # noqa: BLE001
+            continue
+        if found is not None:
+            return found
+    return None
+
+
+def secret(key: str) -> str:
+    """Read one key from the host's secret store, flat or under a section."""
+    store = secrets_store()
+    if store is None:
         return ""
+    try:
+        value = store.get(key)
+    except Exception:  # noqa: BLE001
+        return ""
+    if value is None:
+        value = _from_a_section(store, key)
     return str(value).strip() if value is not None else ""
 
 
@@ -99,6 +139,61 @@ def get_setting(key: str, env_values: Optional[Dict[str, str]] = None) -> str:
     if env_values:
         return (env_values.get(key) or "").strip()
     return ""
+
+
+# Every key the app understands, for the "where did my settings come from"
+# panel. Order is the order an operator meets them.
+SETTING_KEYS = (
+    KEY_CLIENT_ID,
+    KEY_CLIENT_SECRET,
+    KEY_REDIRECT_URI,
+    KEY_CLIENT_SECRETS,
+    KEY_INDEX_SHEET,
+    KEY_INDEX_TAB,
+    KEY_MASTER_SHEET,
+    KEY_MASTER_TAB,
+    KEY_TOKEN_FILE,
+)
+
+SOURCE_ENVIRONMENT = "environment variable"
+SOURCE_SECRETS = "secrets"
+SOURCE_ENV_FILE = ".env file"
+
+
+def setting_source(key: str, env_values: Optional[Dict[str, str]] = None) -> str:
+    """Which source `get_setting` takes this key from, or "" for none.
+
+    Deliberately returns where a value came from and never the value: this is
+    shown to whoever is configuring the app, and half these keys are secrets.
+    """
+    if os.environ.get(key):
+        return SOURCE_ENVIRONMENT
+    if secret(key):
+        return SOURCE_SECRETS
+    if env_values and (env_values.get(key) or "").strip():
+        return SOURCE_ENV_FILE
+    return ""
+
+
+def secret_key_names() -> list[str]:
+    """Names of the keys the secret store holds. Names only - never values.
+
+    A misspelling is the likeliest reason a secret that is definitely set
+    reads as missing, and it is invisible until the names are laid side by
+    side with the ones the app looks for.
+    """
+    store = secrets_store()
+    if store is None:
+        return []
+    names: list[str] = []
+    try:
+        for name, value in store.items():
+            names.append(str(name))
+            if hasattr(value, "keys"):
+                names.extend(f"{name}.{inner}" for inner in value.keys())
+    except Exception:  # noqa: BLE001
+        return names
+    return sorted(names)
 
 
 @dataclass

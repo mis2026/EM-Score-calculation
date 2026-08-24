@@ -134,3 +134,45 @@ def test_no_token_is_written_to_the_shared_disk(deployed):
     app.run()
 
     assert list(deployed.iterdir()) == []
+
+
+# -- diagnosing a misconfigured host ---------------------------------------
+
+
+@pytest.fixture
+def unconfigured(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for key in ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET",
+                "GOOGLE_OAUTH_CLIENT_SECRETS", "FMS_REDIRECT_URI"):
+        monkeypatch.delenv(key, raising=False)
+    return tmp_path
+
+
+def test_an_unconfigured_app_reports_what_it_looked_for(unconfigured):
+    """The message alone cannot distinguish absent from misspelled from nested."""
+    app = _app().run()
+    assert not app.exception
+
+    settings = [
+        table.value for table in app.sidebar.dataframe
+        if "Setting" in getattr(table.value, "columns", [])
+    ]
+    assert settings, "the configuration table was not rendered"
+    listed = list(settings[0]["Setting"])
+    assert "GOOGLE_OAUTH_CLIENT_ID" in listed
+    assert "FMS_REDIRECT_URI" in listed
+    assert set(settings[0]["Read from"]) == {"- not set -"}
+
+
+def test_configuration_can_be_re_read_without_a_reboot(unconfigured, monkeypatch):
+    """Saving a secret should not mean guessing whether the app has seen it."""
+    app = _app().run()
+    button = [b for b in app.sidebar.button if b.label == "Re-read configuration"]
+    assert button, "no way to pick up newly saved settings"
+
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "shh")
+    monkeypatch.setenv("FMS_REDIRECT_URI", REDIRECT_URI)
+    button[0].click().run()
+
+    assert _consent_link(app).startswith("https://accounts.google.com/o/oauth2/auth")
