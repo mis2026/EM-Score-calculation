@@ -54,6 +54,29 @@ def _app():
     return app
 
 
+class _FakeCredentials:
+    """Enough of a credentials object for the sign-in path to store it."""
+
+    valid = True
+    expired = False
+    refresh_token = "refresh-token"
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+
+    def to_json(self):
+        import json
+
+        return json.dumps(
+            {
+                "token": "access-token",
+                "refresh_token": "refresh-token",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "client_id": CLIENT_ID,
+                "client_secret": "shh",
+                "scopes": self.scopes,
+            }
+        )
+
+
 def _consent_link(app) -> str:
     links = app.sidebar.get("link_button")
     assert links, "no sign-in link was rendered"
@@ -95,17 +118,66 @@ def test_desktop_mode_still_offers_the_button(local):
 # -- the callback -----------------------------------------------------------
 
 
-def test_a_redirect_from_another_session_is_refused(deployed):
-    """No matching state means a stale tab or a forged redirect. Both stop here."""
+def test_an_unknown_state_is_refused(deployed):
+    """A state this app never issued: a stale tab, or a forged redirect."""
     app = _app()
     app.query_params["code"] = "4/an-authorization-code"
     app.query_params["state"] = "not-the-state-we-issued"
     app.run()
 
     assert not app.exception
-    assert "did not belong to this session" in app.session_state.auth_error
+    assert "could not be matched" in app.session_state.auth_error
     # The spent code must not survive in the URL for a reload to replay.
     assert "code" not in app.query_params
+
+
+def test_the_sign_in_completes_in_a_different_session(deployed, monkeypatch):
+    """The whole point: consent is a full page navigation away and back.
+
+    The session that issued the link is gone by the time Google returns, so
+    anything held in session_state has gone with it. What the callback needs
+    has to outlive the session that started the sign-in.
+    """
+    import fms_scoring.app as module
+
+    monkeypatch.setattr(module, "exchange_code", lambda *a, **k: _FakeCredentials())
+    monkeypatch.setattr(module, "credentials_email", lambda credentials: "her@example.com")
+
+    starting = _app().run()
+    state = starting.session_state.oauth_state
+    assert state
+
+    # A brand new session, exactly as the browser arrives back from Google.
+    returning = _app()
+    returning.query_params["code"] = "4/an-authorization-code"
+    returning.query_params["state"] = state
+    returning.run()
+
+    assert not returning.exception
+    assert not returning.session_state.auth_error
+    assert returning.session_state.account_email == "her@example.com"
+
+
+def test_a_sign_in_cannot_be_completed_twice(deployed, monkeypatch):
+    """One code, one redemption. A replayed redirect must not sign anyone in."""
+    import fms_scoring.app as module
+
+    monkeypatch.setattr(module, "exchange_code", lambda *a, **k: _FakeCredentials())
+    monkeypatch.setattr(module, "credentials_email", lambda credentials: "her@example.com")
+
+    state = _app().run().session_state.oauth_state
+
+    first = _app()
+    first.query_params["code"] = "4/an-authorization-code"
+    first.query_params["state"] = state
+    first.run()
+    assert not first.session_state.auth_error
+
+    replay = _app()
+    replay.query_params["code"] = "4/an-authorization-code"
+    replay.query_params["state"] = state
+    replay.run()
+    assert "could not be matched" in replay.session_state.auth_error
 
 
 def test_googles_refusal_is_reported(deployed):

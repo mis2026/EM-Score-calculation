@@ -8,6 +8,7 @@ it to a master Google Sheet. Scoring is a view over that master table.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -148,17 +149,62 @@ def session_credentials():
     return credentials
 
 
+# A consent link takes the browser to Google and back, and the round trip is a
+# full page navigation: the Streamlit session that issued the link is gone by
+# the time the person returns. So what has to outlive it cannot live in
+# session_state.
+PENDING_SIGN_IN_SECONDS = 15 * 60
+
+
+@st.cache_resource
+def _pending_sign_ins() -> Dict[str, Tuple[str, float]]:
+    """State -> (PKCE verifier, issued at), shared by every session here.
+
+    The resource cache belongs to the process rather than the session, which is
+    exactly the lifetime needed: long enough to span the trip out to Google,
+    and gone when the app restarts.
+    """
+    return {}
+
+
+def _remember_sign_in(state: str, code_verifier: str) -> None:
+    pending = _pending_sign_ins()
+    cutoff = time.time() - PENDING_SIGN_IN_SECONDS
+    # Abandoned sign-ins are the common case - people close the tab. Sweep on
+    # write so the store cannot grow without bound.
+    for old in [key for key, (_, at) in pending.items() if at < cutoff]:
+        pending.pop(old, None)
+    pending[state] = (code_verifier, time.time())
+
+
+def _claim_sign_in(state: str) -> Optional[str]:
+    """The verifier for this state, once. None if unknown or expired.
+
+    Single use: a code that has been redeemed must not be redeemable again.
+    """
+    if not state:
+        return None
+    entry = _pending_sign_ins().pop(state, None)
+    if entry is None:
+        return None
+    code_verifier, issued_at = entry
+    if time.time() - issued_at > PENDING_SIGN_IN_SECONDS:
+        return None
+    return code_verifier
+
+
 def _authorization_url(client_config: dict, redirect_uri: str) -> str:
     """Build the consent URL once per session, and keep it.
 
     Streamlit reruns the whole script on every interaction. Rebuilding the URL
-    each time would mint a fresh CSRF state and so invalidate the link the
-    person is at that moment about to click.
+    each time would mint a fresh state and leave a pending entry behind for
+    every rerun.
     """
     cached = st.session_state.get("oauth_url")
     if cached:
         return cached
-    url, state = web_authorization_url(client_config, redirect_uri)
+    url, state, code_verifier = web_authorization_url(client_config, redirect_uri)
+    _remember_sign_in(state, code_verifier)
     st.session_state.oauth_url = url
     st.session_state.oauth_state = state
     return url
@@ -231,17 +277,18 @@ def handle_oauth_callback() -> None:
     if not code or not st.session_state.env.use_web_flow:
         return
 
-    expected = st.session_state.get("oauth_state", "")
     returned = params.get("state", "")
     st.query_params.clear()
     _forget_authorization_url()
 
-    if not expected or returned != expected:
-        # A stale tab or a forged redirect. Indistinguishable from here, and
-        # both end the same way.
+    code_verifier = _claim_sign_in(returned)
+    if code_verifier is None:
+        # Never issued here, already redeemed, older than the window, or the
+        # app restarted while the person was consenting.
         st.session_state.auth_error = (
-            "That sign-in did not belong to this session. "
-            "Start it again from the sidebar."
+            "That sign-in could not be matched to one started here - it may "
+            "have expired, or already been used. Start it again from the "
+            "sidebar."
         )
         return
 
@@ -250,7 +297,9 @@ def handle_oauth_callback() -> None:
         client_config, _ = _client_config()
         if client_config is None:
             raise AuthError("No OAuth client configured.")
-        credentials = exchange_code(client_config, env.redirect_uri, code)
+        credentials = exchange_code(
+            client_config, env.redirect_uri, code, code_verifier
+        )
     except AuthError as error:
         st.session_state.auth_error = str(error)
         return

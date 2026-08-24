@@ -115,7 +115,7 @@ def test_inline_parts_without_redirect_uri_stay_desktop():
 
 def test_authorization_url_asks_for_offline_access():
     """Without offline access the session dies in an hour with no renewal."""
-    url, state = web_authorization_url(WEB_CLIENT, "https://app.example/")
+    url, state, _ = web_authorization_url(WEB_CLIENT, "https://app.example/")
     assert url.startswith("https://accounts.google.com/o/oauth2/auth")
     assert "access_type=offline" in url
     assert "prompt=consent" in url
@@ -124,9 +124,16 @@ def test_authorization_url_asks_for_offline_access():
 
 def test_authorization_url_state_changes_every_call():
     """Why app.py caches the URL: a new state invalidates the old link."""
-    _, first = web_authorization_url(WEB_CLIENT, "https://app.example/")
-    _, second = web_authorization_url(WEB_CLIENT, "https://app.example/")
+    _, first, _ = web_authorization_url(WEB_CLIENT, "https://app.example/")
+    _, second, _ = web_authorization_url(WEB_CLIENT, "https://app.example/")
     assert first != second
+
+
+def test_authorization_url_hands_back_the_pkce_verifier():
+    """It has to be kept: the exchange fails without the matching verifier."""
+    url, _, verifier = web_authorization_url(WEB_CLIENT, "https://app.example/")
+    assert verifier
+    assert "code_challenge=" in url
 
 
 def test_web_flow_rejects_a_desktop_client():

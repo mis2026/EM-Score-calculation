@@ -381,8 +381,14 @@ def build_web_flow(client_config: Dict[str, Any], redirect_uri: str):
 
 def web_authorization_url(
     client_config: Dict[str, Any], redirect_uri: str
-) -> tuple[str, str]:
-    """Where to send the person to consent, and the state to check on return."""
+) -> tuple[str, str, str]:
+    """Where to send the person to consent, and what to keep until they return.
+
+    Returns (url, state, code_verifier). Both of the latter must survive until
+    the redirect comes back: the state identifies the sign-in, and the PKCE
+    verifier is what proves the code being redeemed belongs to the request that
+    started it. Google rejects the exchange outright without the matching one.
+    """
     flow = build_web_flow(client_config, redirect_uri)
     url, state = flow.authorization_url(
         access_type="offline",
@@ -391,14 +397,24 @@ def web_authorization_url(
         # the session would die an hour later with no way to renew it.
         prompt="consent",
     )
-    return url, state
+    return url, state, flow.code_verifier
 
 
 def exchange_code(
-    client_config: Dict[str, Any], redirect_uri: str, code: str
+    client_config: Dict[str, Any],
+    redirect_uri: str,
+    code: str,
+    code_verifier: str = "",
 ) -> Credentials:
-    """Trade the `?code=` Google redirected back with for credentials."""
+    """Trade the `?code=` Google redirected back with for credentials.
+
+    `code_verifier` must be the one `web_authorization_url` returned for this
+    sign-in; a fresh flow would generate a different one and Google would
+    refuse the exchange.
+    """
     flow = build_web_flow(client_config, redirect_uri)
+    if code_verifier:
+        flow.code_verifier = code_verifier
     try:
         flow.fetch_token(code=code)
     except Exception as error:  # oauthlib raises a wide range here
