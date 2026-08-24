@@ -1,11 +1,19 @@
-"""Google OAuth sign-in (installed/desktop flow).
+"""Google OAuth sign-in, in two flavours.
 
 The app acts as the signed-in person, so any sheet they can already open is
-readable without sharing anything with a robot account. Consent happens once;
-the refresh token is cached in `token.json` and reused on every later run.
+readable without sharing anything with a robot account. That holds for both
+flows here; what differs is where the consent browser lives.
 
-Desktop flow means the consent browser must open on the same machine that runs
-the app. That is the trade for not needing a registered redirect URI.
+*Desktop* flow (`sign_in`) opens the browser on the machine running the app and
+caches the refresh token in `token.json`. That is the trade for not needing a
+registered redirect URI, and it is what local use wants.
+
+*Web* flow (`web_authorization_url` / `exchange_code`) sends the person to
+Google and takes them back at a registered redirect URI. It is the only one
+that can work when the app is served to someone else's browser - a deployment.
+There the token belongs to one viewer's session and must **never** reach
+`token.json`: the server's disk is shared by every viewer, so a cached token
+would hand the next arrival the last person's Google account.
 """
 
 from __future__ import annotations
@@ -59,10 +67,19 @@ class AuthStatus:
     client_configured: bool = False
     client_source: str = ""
     token_path: str = DEFAULT_TOKEN_FILE
+    # "desktop" caches a token on disk; "web" keeps it in the browser session.
+    mode: str = "desktop"
+    # Where to send the person to consent. Web flow only - the desktop flow
+    # runs the whole exchange in-process.
+    auth_url: str = ""
 
     @property
     def can_sign_in(self) -> bool:
         return self.client_configured and not self.signed_in
+
+    @property
+    def is_web(self) -> bool:
+        return self.mode == "web"
 
 
 # --------------------------------------------------------------------------
@@ -70,23 +87,40 @@ class AuthStatus:
 # --------------------------------------------------------------------------
 
 
-def _client_config_from_parts(client_id: str, client_secret: str) -> Dict[str, Any]:
-    """Build an installed-app client config from a bare id/secret pair."""
-    return {
-        "installed": {
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-            "token_uri": "https://oauth2.googleapis.com/token",
-            "redirect_uris": ["http://localhost"],
-        }
+def is_web_client(config: Optional[Dict[str, Any]]) -> bool:
+    """True for an OAuth client of type 'Web application'.
+
+    The downloaded JSON names its own type - `web` or `installed` - so that key
+    is what selects the flow and nothing has to be configured twice.
+    """
+    return bool(config) and "web" in config
+
+
+def _client_config_from_parts(
+    client_id: str, client_secret: str, redirect_uri: str = ""
+) -> Dict[str, Any]:
+    """Build a client config from a bare id/secret pair.
+
+    A redirect URI means the browser-redirect flow, so the config is shaped as
+    a `web` client. This is the form a deployment uses: id and secret come from
+    the host's secret store, with no JSON file on disk at all.
+    """
+    block = {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
     }
+    if redirect_uri:
+        return {"web": {**block, "redirect_uris": [redirect_uri]}}
+    return {"installed": {**block, "redirect_uris": ["http://localhost"]}}
 
 
 def load_client_config(
     secrets_path: str = "",
     client_id: str = "",
     client_secret: str = "",
+    redirect_uri: str = "",
 ) -> tuple[Optional[Dict[str, Any]], str]:
     """Find the OAuth client credentials.
 
@@ -100,7 +134,10 @@ def load_client_config(
         return _read_client_file(path), str(path)
 
     if client_id and client_secret:
-        return _client_config_from_parts(client_id, client_secret), "environment"
+        return (
+            _client_config_from_parts(client_id, client_secret, redirect_uri),
+            "environment",
+        )
 
     for name in CLIENT_SECRET_CANDIDATES:
         path = Path(name)
@@ -121,11 +158,9 @@ def _read_client_file(path: Path) -> Dict[str, Any]:
             f"{path} does not look like an OAuth client file. Download it from "
             "Google Cloud Console > Credentials > OAuth client ID."
         )
-    if "web" in config and "installed" not in config:
-        raise AuthError(
-            f"{path} is a *Web application* OAuth client. This app uses the "
-            "desktop flow - create an OAuth client of type 'Desktop app' instead."
-        )
+    # Both types are usable: `installed` drives the desktop flow, `web` the
+    # redirect flow. Which one a run needs is decided by whether a redirect URI
+    # is configured, not here.
     return config
 
 
@@ -154,21 +189,39 @@ def load_credentials(token_path: str = DEFAULT_TOKEN_FILE) -> Optional[Credentia
     if credentials.valid:
         return credentials
 
-    if credentials.expired and credentials.refresh_token:
-        try:
-            credentials.refresh(Request())
-        except RefreshError as error:
-            # Consent withdrawn, password changed, or token expired past its
-            # refresh window. The cached file is now useless.
-            logger.warning("Stored token could not be refreshed: %s", error)
-            return None
-        except GoogleAuthError as error:
-            logger.warning("Token refresh failed: %s", error)
-            return None
-        save_credentials(credentials, token_path)
-        return credentials
+    refreshed = refresh_if_needed(credentials)
+    if refreshed is None:
+        return None
+    save_credentials(refreshed, token_path)
+    return refreshed
 
-    return None
+
+def refresh_if_needed(credentials: Optional[Credentials]) -> Optional[Credentials]:
+    """Return usable credentials, renewing an expired access token first.
+
+    Returns None rather than raising when the grant itself is gone, for the
+    reason `load_credentials` does: that belongs at the sign-in button, not in
+    a stack trace. Shared with the web flow, whose credentials live in the
+    session and so never pass through the token file.
+    """
+    if credentials is None:
+        return None
+    if credentials.valid:
+        return credentials
+    if not (credentials.expired and credentials.refresh_token):
+        return None
+
+    try:
+        credentials.refresh(Request())
+    except RefreshError as error:
+        # Consent withdrawn, password changed, or token expired past its
+        # refresh window. What we hold is now useless.
+        logger.warning("Stored token could not be refreshed: %s", error)
+        return None
+    except GoogleAuthError as error:
+        logger.warning("Token refresh failed: %s", error)
+        return None
+    return credentials
 
 
 def save_credentials(credentials: Credentials, token_path: str = DEFAULT_TOKEN_FILE) -> None:
@@ -189,6 +242,26 @@ def _restrict_permissions(path: Path) -> None:
     except OSError:
         # Windows and some filesystems ignore this; the file is gitignored.
         pass
+
+
+def credentials_to_state(credentials: Credentials) -> Dict[str, Any]:
+    """Serialise credentials for a session store - never for disk.
+
+    `to_json` already produces exactly what `from_authorized_user_info` reads
+    back, so the web flow reuses the file format without using a file.
+    """
+    return json.loads(credentials.to_json())
+
+
+def credentials_from_state(data: Optional[Dict[str, Any]]) -> Optional[Credentials]:
+    """Rebuild credentials stashed by `credentials_to_state`."""
+    if not data:
+        return None
+    try:
+        return Credentials.from_authorized_user_info(data, SCOPES)
+    except (ValueError, KeyError) as error:
+        logger.warning("Ignoring unusable session credentials: %s", error)
+        return None
 
 
 def sign_out(token_path: str = DEFAULT_TOKEN_FILE) -> bool:
@@ -258,11 +331,83 @@ def _explain_sign_in_failure(error: Exception) -> str:
             "Redirect URI mismatch. The OAuth client must be of type "
             "'Desktop app' for this flow."
         )
+    if "invalid_grant" in text:
+        return (
+            "Google rejected the sign-in code. It is single-use and short-lived - "
+            "this usually means the page was reloaded or the back button was used "
+            "after signing in. Start the sign-in again."
+        )
     if "invalid_client" in text:
         return "Google rejected the OAuth client ID or secret. Re-download the client file."
     if "timed out" in text.lower() or "timeout" in text.lower():
         return "Timed out waiting for consent in the browser. Try signing in again."
     return f"Sign-in failed: {text}"
+
+
+# --------------------------------------------------------------------------
+# Web flow (deployment): Google redirects the person back to the app
+# --------------------------------------------------------------------------
+
+
+def build_web_flow(client_config: Dict[str, Any], redirect_uri: str):
+    """A `Flow` pinned to the redirect URI registered with Google.
+
+    Refuses a desktop client outright rather than letting Google reject the
+    redirect later with `redirect_uri_mismatch`, which reads like a typo in the
+    URI when the real problem is the client type.
+    """
+    from google_auth_oauthlib.flow import Flow
+
+    if not redirect_uri:
+        raise AuthError(
+            "No redirect URI is configured, so the browser cannot be sent back "
+            "here after consent. Set FMS_REDIRECT_URI to this app's URL."
+        )
+    if not is_web_client(client_config):
+        raise AuthError(
+            "A redirect URI is configured, which selects the browser-redirect "
+            "flow - that needs an OAuth client of type 'Web application'. The "
+            "client supplied is a 'Desktop app' client."
+        )
+
+    try:
+        flow = Flow.from_client_config(client_config, scopes=SCOPES)
+    except (ValueError, KeyError) as error:
+        raise AuthError(f"OAuth client configuration is invalid: {error}") from error
+
+    flow.redirect_uri = redirect_uri
+    return flow
+
+
+def web_authorization_url(
+    client_config: Dict[str, Any], redirect_uri: str
+) -> tuple[str, str]:
+    """Where to send the person to consent, and the state to check on return."""
+    flow = build_web_flow(client_config, redirect_uri)
+    url, state = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+        # Without this Google issues no refresh token on a repeat consent, and
+        # the session would die an hour later with no way to renew it.
+        prompt="consent",
+    )
+    return url, state
+
+
+def exchange_code(
+    client_config: Dict[str, Any], redirect_uri: str, code: str
+) -> Credentials:
+    """Trade the `?code=` Google redirected back with for credentials."""
+    flow = build_web_flow(client_config, redirect_uri)
+    try:
+        flow.fetch_token(code=code)
+    except Exception as error:  # oauthlib raises a wide range here
+        raise AuthError(_explain_sign_in_failure(error)) from error
+
+    credentials = flow.credentials
+    if credentials is None:
+        raise AuthError("Google returned no credentials for this sign-in.")
+    return credentials
 
 
 # --------------------------------------------------------------------------

@@ -12,11 +12,16 @@ from fms_scoring.auth import (
     SCOPES,
     WRITE_SCOPE,
     AuthError,
+    build_web_flow,
+    credentials_from_state,
+    credentials_to_state,
     has_write_scope,
+    is_web_client,
     load_client_config,
     load_credentials,
     save_credentials,
     sign_out,
+    web_authorization_url,
 )
 
 DESKTOP_CLIENT = {
@@ -70,12 +75,114 @@ def test_missing_explicit_path_is_named():
     assert "not found" in str(error.value)
 
 
-def test_web_client_is_rejected_with_guidance(tmp_path):
+def test_web_client_is_accepted(tmp_path):
+    """Both client types are usable now; the redirect URI picks the flow."""
     path = tmp_path / "web.json"
     path.write_text(json.dumps(WEB_CLIENT), encoding="utf-8")
+    config, source = load_client_config(secrets_path=str(path))
+    assert is_web_client(config)
+    assert source == str(path)
+
+
+def test_desktop_client_is_not_a_web_client(tmp_path):
+    path = tmp_path / "desktop.json"
+    path.write_text(json.dumps(DESKTOP_CLIENT), encoding="utf-8")
+    config, _ = load_client_config(secrets_path=str(path))
+    assert not is_web_client(config)
+
+
+# -- inline id/secret: the shape follows the redirect URI -------------------
+
+
+def test_inline_parts_with_redirect_uri_build_a_web_client():
+    """A deployment configures the client entirely from secrets, no file."""
+    config, source = load_client_config(
+        client_id="abc", client_secret="shh", redirect_uri="https://app.example/"
+    )
+    assert source == "environment"
+    assert is_web_client(config)
+    assert config["web"]["redirect_uris"] == ["https://app.example/"]
+
+
+def test_inline_parts_without_redirect_uri_stay_desktop():
+    config, _ = load_client_config(client_id="abc", client_secret="shh")
+    assert not is_web_client(config)
+    assert config["installed"]["client_id"] == "abc"
+
+
+# -- web flow ---------------------------------------------------------------
+
+
+def test_authorization_url_asks_for_offline_access():
+    """Without offline access the session dies in an hour with no renewal."""
+    url, state = web_authorization_url(WEB_CLIENT, "https://app.example/")
+    assert url.startswith("https://accounts.google.com/o/oauth2/auth")
+    assert "access_type=offline" in url
+    assert "prompt=consent" in url
+    assert state
+
+
+def test_authorization_url_state_changes_every_call():
+    """Why app.py caches the URL: a new state invalidates the old link."""
+    _, first = web_authorization_url(WEB_CLIENT, "https://app.example/")
+    _, second = web_authorization_url(WEB_CLIENT, "https://app.example/")
+    assert first != second
+
+
+def test_web_flow_rejects_a_desktop_client():
     with pytest.raises(AuthError) as error:
-        load_client_config(secrets_path=str(path))
-    assert "Desktop app" in str(error.value)
+        build_web_flow(DESKTOP_CLIENT, "https://app.example/")
+    assert "Web application" in str(error.value)
+
+
+def test_web_flow_needs_a_redirect_uri():
+    with pytest.raises(AuthError) as error:
+        build_web_flow(WEB_CLIENT, "")
+    assert "redirect URI" in str(error.value)
+
+
+def test_web_sign_in_writes_no_token_file(tmp_path, monkeypatch):
+    """The one that matters: a deployment's disk is shared by every viewer.
+
+    Building the consent URL and stashing credentials for a session must leave
+    no token behind, or the next arrival inherits the last person's account.
+    """
+    monkeypatch.chdir(tmp_path)
+    web_authorization_url(WEB_CLIENT, "https://app.example/")
+    credentials_to_state(_fake_credentials())
+    assert list(tmp_path.iterdir()) == []
+
+
+# -- session-held credentials ----------------------------------------------
+
+
+def _fake_credentials():
+    from google.oauth2.credentials import Credentials
+
+    return Credentials(
+        token="access-token",
+        refresh_token="refresh-token",
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id="123.apps.googleusercontent.com",
+        client_secret="secret",
+        scopes=SCOPES,
+    )
+
+
+def test_credentials_survive_a_session_round_trip():
+    restored = credentials_from_state(credentials_to_state(_fake_credentials()))
+    assert restored.refresh_token == "refresh-token"
+    assert restored.client_id == "123.apps.googleusercontent.com"
+
+
+def test_credentials_from_state_tolerates_nothing():
+    assert credentials_from_state(None) is None
+    assert credentials_from_state({}) is None
+
+
+def test_credentials_from_state_tolerates_rubbish():
+    """A mangled session store sends you to sign-in, not to a stack trace."""
+    assert credentials_from_state({"not": "a token"}) is None
 
 
 def test_service_account_file_is_rejected(tmp_path):

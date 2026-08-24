@@ -4,6 +4,8 @@ credentials*.json
 oauth_client*.json
 token.json
 *.token.json
+# Local stand-in for the deployment host's secret store
+.streamlit/secrets.toml
 
 # App state
 fms_config.json

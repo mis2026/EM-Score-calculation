@@ -1,8 +1,13 @@
-"""Environment-file configuration.
+"""Environment configuration.
 
 OAuth client details and sheet IDs come from a `.env` file at the project root
 so nothing has to be typed into the UI on every run. Real environment
 variables win over the file, so a container can inject settings without one.
+
+A deployment has neither: `.env` is gitignored and never shipped, and a hosted
+Streamlit app is configured through `st.secrets`. So secrets are read as a
+third source, between the two - which is what lets the same keys describe a
+laptop and a deployed app without a second code path.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ ENV_FILE = ".env"
 KEY_CLIENT_SECRETS = "GOOGLE_OAUTH_CLIENT_SECRETS"
 KEY_CLIENT_ID = "GOOGLE_OAUTH_CLIENT_ID"
 KEY_CLIENT_SECRET = "GOOGLE_OAUTH_CLIENT_SECRET"
+KEY_REDIRECT_URI = "FMS_REDIRECT_URI"
 KEY_TOKEN_FILE = "FMS_TOKEN_FILE"
 KEY_INDEX_SHEET = "FMS_INDEX_SHEET"
 KEY_INDEX_TAB = "FMS_INDEX_TAB"
@@ -64,11 +70,32 @@ def load_env_file(path: str | os.PathLike = ENV_FILE) -> Dict[str, str]:
     return values
 
 
+def secret(key: str) -> str:
+    """Read one key from `st.secrets`, or "" if there is nothing to read.
+
+    Streamlit is imported lazily and every failure is swallowed on purpose:
+    this module is used by scripts and tests that never start Streamlit, and
+    `st.secrets` raises rather than returning empty when no secrets file
+    exists. Absent configuration is not an error here - it is the normal case
+    on a laptop.
+    """
+    try:
+        import streamlit as st
+
+        value = st.secrets.get(key)
+    except Exception:  # noqa: BLE001 - any failure means "not configured"
+        return ""
+    return str(value).strip() if value is not None else ""
+
+
 def get_setting(key: str, env_values: Optional[Dict[str, str]] = None) -> str:
-    """Real environment variables win over .env, as usual."""
+    """Most explicit source wins: real environment, then secrets, then .env."""
     from_process = os.environ.get(key)
     if from_process:
         return from_process.strip()
+    from_secrets = secret(key)
+    if from_secrets:
+        return from_secrets
     if env_values:
         return (env_values.get(key) or "").strip()
     return ""
@@ -81,6 +108,7 @@ class EnvConfig:
     client_secrets_path: str = ""
     client_id: str = ""
     client_secret: str = ""
+    redirect_uri: str = ""
     token_file: str = ""
     index_sheet: str = ""
     index_tab: str = ""
@@ -91,6 +119,15 @@ class EnvConfig:
     def has_inline_client(self) -> bool:
         return bool(self.client_id and self.client_secret)
 
+    @property
+    def use_web_flow(self) -> bool:
+        """A configured redirect URI is what selects the browser-redirect flow.
+
+        Deliberately one setting rather than a mode switch: the redirect URI is
+        needed for the flow anyway, and a deployment cannot work without it.
+        """
+        return bool(self.redirect_uri)
+
 
 def load_env_config(path: str | os.PathLike = ENV_FILE) -> EnvConfig:
     """Read everything the app can take from the environment."""
@@ -99,6 +136,7 @@ def load_env_config(path: str | os.PathLike = ENV_FILE) -> EnvConfig:
         client_secrets_path=get_setting(KEY_CLIENT_SECRETS, values),
         client_id=get_setting(KEY_CLIENT_ID, values),
         client_secret=get_setting(KEY_CLIENT_SECRET, values),
+        redirect_uri=get_setting(KEY_REDIRECT_URI, values),
         token_file=get_setting(KEY_TOKEN_FILE, values),
         index_sheet=get_setting(KEY_INDEX_SHEET, values),
         index_tab=get_setting(KEY_INDEX_TAB, values),

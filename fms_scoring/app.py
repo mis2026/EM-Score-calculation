@@ -40,10 +40,15 @@ from .auth import (
     AuthError,
     AuthStatus,
     credentials_email,
+    credentials_from_state,
+    credentials_to_state,
+    exchange_code,
     load_client_config,
     load_credentials,
+    refresh_if_needed,
     sign_in,
     sign_out,
+    web_authorization_url,
 )
 from .env import load_env_config
 from .export import timestamped_name, to_csv_bytes, to_excel_bytes
@@ -107,16 +112,66 @@ WEIGHT_METHOD_COLUMN = {
 # --------------------------------------------------------------------------
 
 
+def _client_config() -> Tuple[Optional[dict], str]:
+    """The OAuth client for this run, with the redirect URI folded in.
+
+    One place, because the redirect URI is what decides whether a bare
+    id/secret pair becomes a `web` or an `installed` client - and every caller
+    has to agree on that.
+    """
+    env = st.session_state.env
+    return load_client_config(
+        env.client_secrets_path, env.client_id, env.client_secret, env.redirect_uri
+    )
+
+
+def session_credentials():
+    """Credentials held for this browser session, refreshed if stale.
+
+    Web flow only, and deliberately never persisted: one deployment serves many
+    people from one filesystem, so a token cached there would be handed to
+    whoever arrives next.
+    """
+    credentials = refresh_if_needed(
+        credentials_from_state(st.session_state.get("web_credentials"))
+    )
+    st.session_state.web_credentials = (
+        credentials_to_state(credentials) if credentials is not None else None
+    )
+    return credentials
+
+
+def _authorization_url(client_config: dict, redirect_uri: str) -> str:
+    """Build the consent URL once per session, and keep it.
+
+    Streamlit reruns the whole script on every interaction. Rebuilding the URL
+    each time would mint a fresh CSRF state and so invalidate the link the
+    person is at that moment about to click.
+    """
+    cached = st.session_state.get("oauth_url")
+    if cached:
+        return cached
+    url, state = web_authorization_url(client_config, redirect_uri)
+    st.session_state.oauth_url = url
+    st.session_state.oauth_state = state
+    return url
+
+
+def _forget_authorization_url() -> None:
+    """Drop the pending consent link so the next sign-in mints a fresh one."""
+    st.session_state.oauth_url = ""
+    st.session_state.oauth_state = ""
+
+
 def current_auth() -> AuthStatus:
     """Resolve the OAuth client and any cached sign-in, for the sidebar."""
     env = st.session_state.env
     token_path = env.token_file or DEFAULT_TOKEN_FILE
-    status = AuthStatus(token_path=token_path)
+    web = env.use_web_flow
+    status = AuthStatus(token_path=token_path, mode="web" if web else "desktop")
 
     try:
-        client_config, source = load_client_config(
-            env.client_secrets_path, env.client_id, env.client_secret
-        )
+        client_config, source = _client_config()
     except AuthError as error:
         status.error = str(error)
         return status
@@ -125,21 +180,82 @@ def current_auth() -> AuthStatus:
     status.client_source = source
     if not status.client_configured:
         status.error = (
-            "No OAuth client found. Download an OAuth client of type "
-            "**Desktop app** from Google Cloud Console and save it as "
-            "`client_secret.json` in this folder, or point "
-            "`GOOGLE_OAUTH_CLIENT_SECRETS` at it in `.env`."
+            "No OAuth client found. Either save a **Desktop app** OAuth client "
+            "as `client_secret.json` in this folder, or set "
+            "`GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` "
+            "(with `FMS_REDIRECT_URI` when this app is deployed)."
         )
         return status
 
-    credentials = load_credentials(token_path)
+    credentials = session_credentials() if web else load_credentials(token_path)
     if credentials is not None:
         status.signed_in = True
         status.email = st.session_state.get("account_email", "")
         if not status.email:
             status.email = credentials_email(credentials)
             st.session_state.account_email = status.email
+        return status
+
+    if web:
+        try:
+            status.auth_url = _authorization_url(client_config, env.redirect_uri)
+        except AuthError as error:
+            status.error = str(error)
     return status
+
+
+def handle_oauth_callback() -> None:
+    """Finish a web sign-in Google has just redirected back from.
+
+    Runs before anything draws: the `?code=` is single-use, so it has to be
+    spent and cleared out of the URL before the person can reload the page onto
+    a dead one.
+    """
+    params = st.query_params
+
+    refusal = params.get("error", "")
+    if refusal:
+        st.query_params.clear()
+        _forget_authorization_url()
+        st.session_state.auth_error = f"Google refused the sign-in: {refusal}"
+        return
+
+    code = params.get("code", "")
+    if not code or not st.session_state.env.use_web_flow:
+        return
+
+    expected = st.session_state.get("oauth_state", "")
+    returned = params.get("state", "")
+    st.query_params.clear()
+    _forget_authorization_url()
+
+    if not expected or returned != expected:
+        # A stale tab or a forged redirect. Indistinguishable from here, and
+        # both end the same way.
+        st.session_state.auth_error = (
+            "That sign-in did not belong to this session. "
+            "Start it again from the sidebar."
+        )
+        return
+
+    env = st.session_state.env
+    try:
+        client_config, _ = _client_config()
+        if client_config is None:
+            raise AuthError("No OAuth client configured.")
+        credentials = exchange_code(client_config, env.redirect_uri, code)
+    except AuthError as error:
+        st.session_state.auth_error = str(error)
+        return
+    except Exception as error:  # noqa: BLE001
+        logger.exception("Web sign-in failed")
+        st.session_state.auth_error = f"Sign-in failed: {error}"
+        return
+
+    st.session_state.auth_error = ""
+    st.session_state.web_credentials = credentials_to_state(credentials)
+    st.session_state.account_email = credentials_email(credentials)
+    _reset_results()
 
 
 def do_sign_in() -> None:
@@ -147,9 +263,7 @@ def do_sign_in() -> None:
     env = st.session_state.env
     token_path = env.token_file or DEFAULT_TOKEN_FILE
     try:
-        client_config, _ = load_client_config(
-            env.client_secrets_path, env.client_id, env.client_secret
-        )
+        client_config, _ = _client_config()
         if client_config is None:
             raise AuthError("No OAuth client configured.")
         credentials = sign_in(client_config, token_path)
@@ -168,11 +282,17 @@ def do_sign_in() -> None:
 
 def do_sign_out() -> None:
     env = st.session_state.env
-    try:
-        sign_out(env.token_file or DEFAULT_TOKEN_FILE)
-    except AuthError as error:
-        st.session_state.auth_error = str(error)
-        return
+    if env.use_web_flow:
+        # Session-only, so forgetting it here is the whole sign-out. The token
+        # file is left alone because in web mode nothing ever wrote one.
+        st.session_state.web_credentials = None
+        _forget_authorization_url()
+    else:
+        try:
+            sign_out(env.token_file or DEFAULT_TOKEN_FILE)
+        except AuthError as error:
+            st.session_state.auth_error = str(error)
+            return
     st.session_state.account_email = ""
     st.session_state.auth_error = ""
     _reset_results()
@@ -192,7 +312,11 @@ def _reset_results() -> None:
 def resolve_fetcher() -> Tuple[Optional[FMSDataFetcher], Optional[str]]:
     """Build a Sheets client from the cached sign-in."""
     env = st.session_state.env
-    credentials = load_credentials(env.token_file or DEFAULT_TOKEN_FILE)
+    credentials = (
+        session_credentials()
+        if env.use_web_flow
+        else load_credentials(env.token_file or DEFAULT_TOKEN_FILE)
+    )
     if credentials is None:
         return None, "Not signed in to Google. Use **Sign in with Google** in the sidebar."
     try:
@@ -227,6 +351,11 @@ def init_session_state() -> None:
         "index_error": "",
         "auth_error": "",
         "account_email": "",
+        # Web flow only: the signed-in token for *this browser session*. It is
+        # never written to disk - see the note in auth.py.
+        "web_credentials": None,
+        "oauth_url": "",
+        "oauth_state": "",
         "period_kind": ALL_TIME,
         # The published master is read once per session, on first load. Without
         # the flag a failed or empty read would be retried on every rerun.
@@ -280,13 +409,34 @@ def render_auth_panel() -> AuthStatus:
         st.error(auth.error or "No OAuth client configured.")
         with st.expander("How to set this up"):
             st.markdown(
-                "1. Google Cloud Console â†’ **APIs & Services â†’ Credentials**\n"
-                "2. **Create credentials â†’ OAuth client ID**\n"
-                "3. Application type: **Desktop app**\n"
-                "4. Download the JSON and save it here as `client_secret.json`\n"
-                "5. Under **OAuth consent screen â†’ Audience**, add your own "
-                "Google address as a test user"
+                "In Google Cloud Console → **APIs & Services → Credentials** "
+                "→ **Create credentials → OAuth client ID**.\n\n"
+                "**Running on this machine** - application type **Desktop app**. "
+                "Download the JSON and save it here as `client_secret.json`.\n\n"
+                "**Deployed** - application type **Web application**, with this "
+                "app's URL as an authorised redirect URI. Put the client id, the "
+                "client secret and that same URL into the host's secrets as "
+                "`GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` and "
+                "`FMS_REDIRECT_URI`. Never commit them.\n\n"
+                "Then, under **OAuth consent screen → Audience**, either "
+                "set the app to **Internal** or add each person as a test user."
             )
+        return auth
+
+    if auth.is_web:
+        if not auth.auth_url:
+            st.error(auth.error or "Could not build the Google sign-in link.")
+            return auth
+        st.link_button(
+            "Sign in with Google",
+            auth.auth_url,
+            type="primary",
+            use_container_width=True,
+        )
+        st.caption(
+            "Google will bring you back here. Your sign-in lasts for this "
+            "browser session only."
+        )
         return auth
 
     st.info(f"OAuth client: `{auth.client_source}`")
@@ -1569,6 +1719,9 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
     init_session_state()
+    # Before anything draws: Google may have just sent this person back here
+    # with a one-shot ?code= in the URL.
+    handle_oauth_callback()
 
     st.title("FMS Master Task List")
     st.caption(

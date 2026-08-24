@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from fms_scoring.env import load_env_config, load_env_file
+import sys
+from types import SimpleNamespace
+
+from fms_scoring.env import get_setting, load_env_config, load_env_file, secret
 
 
 def write_env(tmp_path, body: str):
@@ -82,3 +85,64 @@ def test_process_env_overrides_env_file(tmp_path, monkeypatch):
     monkeypatch.setenv("FMS_INDEX_SHEET", "from-process")
     path = write_env(tmp_path, "FMS_INDEX_SHEET=from-file\n")
     assert load_env_config(path).index_sheet == "from-process"
+
+
+# -- Streamlit secrets ------------------------------------------------------
+#
+# A deployment ships no .env: the host holds the configuration. These cover the
+# third source get_setting reads, and the fact that its absence is normal.
+
+
+class _FakeSecrets:
+    def __init__(self, values):
+        self._values = values
+
+    def get(self, key):
+        return self._values.get(key)
+
+
+def _install_fake_streamlit(monkeypatch, secrets):
+    monkeypatch.setitem(sys.modules, "streamlit", SimpleNamespace(secrets=secrets))
+
+
+def test_secret_is_read_from_streamlit(monkeypatch):
+    _install_fake_streamlit(monkeypatch, _FakeSecrets({"FMS_REDIRECT_URI": "https://app/"}))
+    assert secret("FMS_REDIRECT_URI") == "https://app/"
+
+
+def test_secrets_beat_the_env_file(monkeypatch):
+    _install_fake_streamlit(monkeypatch, _FakeSecrets({"FMS_INDEX_SHEET": "from-secrets"}))
+    monkeypatch.delenv("FMS_INDEX_SHEET", raising=False)
+    assert get_setting("FMS_INDEX_SHEET", {"FMS_INDEX_SHEET": "from-file"}) == "from-secrets"
+
+
+def test_real_environment_still_wins(monkeypatch):
+    _install_fake_streamlit(monkeypatch, _FakeSecrets({"FMS_INDEX_SHEET": "from-secrets"}))
+    monkeypatch.setenv("FMS_INDEX_SHEET", "from-process")
+    assert get_setting("FMS_INDEX_SHEET", {"FMS_INDEX_SHEET": "from-file"}) == "from-process"
+
+
+def test_missing_secrets_fall_through_to_the_env_file(monkeypatch):
+    """No secrets file is the normal case on a laptop, not an error."""
+
+    class _Raises:
+        def get(self, key):
+            raise FileNotFoundError("no secrets.toml")
+
+    _install_fake_streamlit(monkeypatch, _Raises())
+    monkeypatch.delenv("FMS_INDEX_SHEET", raising=False)
+    assert get_setting("FMS_INDEX_SHEET", {"FMS_INDEX_SHEET": "from-file"}) == "from-file"
+
+
+def test_redirect_uri_selects_the_web_flow(tmp_path, monkeypatch):
+    monkeypatch.delenv("FMS_REDIRECT_URI", raising=False)
+    path = write_env(tmp_path, "FMS_REDIRECT_URI=https://app.example/")
+    config = load_env_config(path)
+    assert config.redirect_uri == "https://app.example/"
+    assert config.use_web_flow
+
+
+def test_no_redirect_uri_means_the_desktop_flow(tmp_path, monkeypatch):
+    monkeypatch.delenv("FMS_REDIRECT_URI", raising=False)
+    config = load_env_config(write_env(tmp_path, "FMS_INDEX_SHEET=abc"))
+    assert not config.use_web_flow

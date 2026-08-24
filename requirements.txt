@@ -1,4 +1,6 @@
-streamlit>=1.40,<2.0  # st.segmented_control (the weighting-method toggle) needs 1.40
+# st.segmented_control (the weighting-method toggle) needs 1.40; the web
+# sign-in flow needs st.query_params.clear(), which lands in 1.45.
+streamlit>=1.45,<2.0
 pandas>=2.0
 numpy>=1.24
 google-api-python-client>=2.120

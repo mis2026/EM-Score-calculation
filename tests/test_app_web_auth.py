@@ -1,0 +1,136 @@
+"""Sign-in wiring for a deployed app, driven through Streamlit's AppTest.
+
+The desktop flow opens a browser on the machine running the app, which is the
+operator's own machine locally and Streamlit's server once deployed. These run
+the real script in web mode - a redirect URI configured - and check the parts
+that cannot be checked by reading the code: that a consent link is actually
+rendered, that it survives a rerun, that a mismatched redirect is refused, and
+above all that nothing writes a token to the shared disk.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from fms_scoring.master import BuildResult
+
+AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
+
+SCRIPT = str(Path(__file__).resolve().parent.parent / "fms_task_scoring.py")
+TIMEOUT = 60
+
+CLIENT_ID = "123.apps.googleusercontent.com"
+REDIRECT_URI = "https://fms.streamlit.app/"
+
+
+@pytest.fixture
+def deployed(tmp_path, monkeypatch):
+    """A web-mode app in an empty directory, so stray files are visible."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "shh")
+    monkeypatch.setenv("FMS_REDIRECT_URI", REDIRECT_URI)
+    return tmp_path
+
+
+@pytest.fixture
+def local(tmp_path, monkeypatch):
+    """The same app with no redirect URI: the desktop flow."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "shh")
+    monkeypatch.delenv("FMS_REDIRECT_URI", raising=False)
+    return tmp_path
+
+
+def _app():
+    """The app with nothing to fetch, so no Google round trip is attempted."""
+    app = AppTest.from_file(SCRIPT, default_timeout=TIMEOUT)
+    app.session_state["build"] = BuildResult()
+    app.session_state["master_loaded"] = True
+    return app
+
+
+def _consent_link(app) -> str:
+    links = app.sidebar.get("link_button")
+    assert links, "no sign-in link was rendered"
+    return links[0].proto.url
+
+
+# -- the link ---------------------------------------------------------------
+
+
+def test_web_mode_offers_a_consent_link(deployed):
+    app = _app().run()
+    assert not app.exception
+    url = _consent_link(app)
+    assert url.startswith("https://accounts.google.com/o/oauth2/auth")
+
+
+def test_the_link_carries_this_deployment_back_to_itself(deployed):
+    query = parse_qs(urlparse(_consent_link(_app().run())).query)
+    assert query["client_id"] == [CLIENT_ID]
+    assert query["redirect_uri"] == [REDIRECT_URI]
+    # Without offline access the sign-in dies an hour later, unrenewable.
+    assert query["access_type"] == ["offline"]
+
+
+def test_the_link_survives_a_rerun(deployed):
+    """Streamlit reruns constantly; a fresh state would break the pending link."""
+    app = _app().run()
+    first = _consent_link(app)
+    app.run()
+    assert _consent_link(app) == first
+
+
+def test_desktop_mode_still_offers_the_button(local):
+    app = _app().run()
+    assert not app.sidebar.get("link_button")
+    assert any(b.label == "Sign in with Google" for b in app.sidebar.button)
+
+
+# -- the callback -----------------------------------------------------------
+
+
+def test_a_redirect_from_another_session_is_refused(deployed):
+    """No matching state means a stale tab or a forged redirect. Both stop here."""
+    app = _app()
+    app.query_params["code"] = "4/an-authorization-code"
+    app.query_params["state"] = "not-the-state-we-issued"
+    app.run()
+
+    assert not app.exception
+    assert "did not belong to this session" in app.session_state.auth_error
+    # The spent code must not survive in the URL for a reload to replay.
+    assert "code" not in app.query_params
+
+
+def test_googles_refusal_is_reported(deployed):
+    app = _app()
+    app.query_params["error"] = "access_denied"
+    app.run()
+
+    assert "access_denied" in app.session_state.auth_error
+    assert "error" not in app.query_params
+
+
+# -- the hazard -------------------------------------------------------------
+
+
+def test_no_token_is_written_to_the_shared_disk(deployed):
+    """One deployment, one filesystem, many viewers.
+
+    A token cached on disk would be picked up by whoever loads the app next,
+    handing them the previous person's Google account. Web mode must leave the
+    directory exactly as it found it.
+    """
+    app = _app()
+    app.query_params["code"] = "4/an-authorization-code"
+    app.query_params["state"] = "mismatched"
+    app.run()
+    app.run()
+
+    assert list(deployed.iterdir()) == []
