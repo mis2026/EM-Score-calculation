@@ -1,0 +1,11 @@
+streamlit>=1.40,<2.0  # st.segmented_control (the weighting-method toggle) needs 1.40
+pandas>=2.0
+numpy>=1.24
+google-api-python-client>=2.120
+google-auth>=2.28
+google-auth-oauthlib>=1.2
+google-auth-httplib2>=0.2
+openpyxl>=3.1
+# Optional but strongly preferred: writes .xlsx exports several times faster
+# than openpyxl on large master lists. The app falls back to openpyxl without it.
+XlsxWriter>=3.2

@@ -1,0 +1,33 @@
+# Declares fms_scoring as an installable package.
+#
+# Nothing about the scoring app changes; this exists so a *second* application
+# (the Process Coordinator tracker) can `pip install -e` this folder and import
+# the parsing engine - fetcher, detect_layout, parse_fms_grid, build_master -
+# instead of copying it. A copy would drift the moment layout detection is
+# tuned here, and drift in that code is silent: a sheet parses to zero rows or
+# to the wrong ID column and nobody is told.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fms-scoring"
+version = "0.1.0"
+description = "FMS master task list, scoring, and the Google Sheets parsing engine behind them."
+requires-python = ">=3.10"
+dependencies = [
+    "pandas>=2.0",
+    "numpy>=1.24",
+    "google-api-python-client>=2.120",
+    "google-auth>=2.28",
+    "google-auth-oauthlib>=1.2",
+    "google-auth-httplib2>=0.2",
+]
+
+# streamlit, openpyxl and XlsxWriter are deliberately not dependencies: they
+# belong to this repo's own UI and exports, not to the parsing engine another
+# app imports. requirements.txt still installs them for running the app here.
+
+[tool.setuptools]
+packages = ["fms_scoring"]

@@ -1,0 +1,35 @@
+# Credentials - never commit
+client_secret*.json
+credentials*.json
+oauth_client*.json
+token.json
+*.token.json
+
+# App state
+fms_config.json
+fms_scoring.log*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Backups
+*.bak
+
+# Environment
+.env
+
+# Packaging metadata
+*.egg-info/
+
+# Companion app - lives in its own repository
+PCs Tracker app/

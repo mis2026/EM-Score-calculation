@@ -1,0 +1,67 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "fms-app",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-m",
+        "streamlit",
+        "run",
+        "fms_task_scoring.py",
+        "--server.port",
+        "8531",
+        "--server.headless",
+        "true"
+      ],
+      "port": 8531,
+      "autoPort": false
+    },
+    {
+      "name": "pcs-tracker",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-m",
+        "uvicorn",
+        "pctracker_api.main:app",
+        "--app-dir",
+        "PCs Tracker app/api",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8534"
+      ],
+      "port": 8534,
+      "autoPort": false
+    },
+    {
+      "name": "pcs-tracker-demo",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-m",
+        "uvicorn",
+        "demo_server:app",
+        "--app-dir",
+        "PCs Tracker app/api",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8535"
+      ],
+      "port": 8535,
+      "autoPort": false
+    },
+    {
+      "name": "pcs-tracker-web",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "PCs Tracker app/web",
+        "run",
+        "dev"
+      ],
+      "port": 5173,
+      "autoPort": false
+    }
+  ]
+}

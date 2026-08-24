@@ -1,0 +1,15 @@
+[server]
+headless = true
+maxUploadSize = 20
+# Reload when a source file changes. Without this, editing anything inside the
+# fms_scoring package leaves the running process executing the version it
+# imported at startup, and the traceback points at the new source while the old
+# code is what actually ran.
+runOnSave = true
+fileWatcherType = "auto"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
