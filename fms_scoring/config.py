@@ -216,6 +216,19 @@ INDEX_ID_COLUMN = 2
 DEFAULT_INDEX_TAB = ""  # empty means "first tab in the spreadsheet"
 DEFAULT_MASTER_TAB = "Master"
 
+# The live registry. One spreadsheet holds both: the first tab lists every FMS
+# sheet, and the `Master` tab is where the assembled list is published back to.
+#
+# Baked in rather than left blank because a deployment has no `fms_config.json`
+# - it is gitignored and never shipped - so every hosted session would open
+# with both fields empty and nothing to fetch. Anything set in the environment
+# or in a saved config still wins over these; see `_initial_config` in app.py.
+#
+# This is an identifier, not a credential: opening the sheet still requires
+# Google to have granted the signed-in person access to it.
+DEFAULT_INDEX_SHEET_ID = "1QPTk3sFFbgpRD7IAgHSlCjx8IguZj4t7Y0bufeEnISY"
+DEFAULT_MASTER_SHEET_ID = DEFAULT_INDEX_SHEET_ID
+
 # FMS task data is read from the tabs whose name marks them as an FMS grid:
 # a tab called exactly "FMS", or one carrying the "_FMS" marker alongside the
 # process it tracks ("Sales_FMS", "PP_FMS"). Matching is case-insensitive, so
@@ -306,7 +319,7 @@ class SheetConfig:
 class OutputSettings:
     """Where the assembled master task list is published."""
 
-    master_sheet_id: str = ""
+    master_sheet_id: str = DEFAULT_MASTER_SHEET_ID
     master_tab: str = DEFAULT_MASTER_TAB
     # Replace the tab's contents on every run. Off would append, which
     # duplicates rows whenever a run is repeated.
@@ -333,7 +346,7 @@ def _only_known(kind, values: Any):
 class AppConfig:
     """Everything worth persisting between sessions. Never holds credentials."""
 
-    index_sheet_id: str = ""
+    index_sheet_id: str = DEFAULT_INDEX_SHEET_ID
     index_tab: str = DEFAULT_INDEX_TAB
     sheets: List[SheetConfig] = field(default_factory=list)
     parse: ParseSettings = field(default_factory=ParseSettings)
@@ -353,7 +366,7 @@ class AppConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AppConfig":
         return cls(
-            index_sheet_id=data.get("index_sheet_id", ""),
+            index_sheet_id=data.get("index_sheet_id", DEFAULT_INDEX_SHEET_ID),
             index_tab=data.get("index_tab", DEFAULT_INDEX_TAB),
             sheets=[_only_known(SheetConfig, s) for s in data.get("sheets", [])],
             parse=_only_known(ParseSettings, data.get("parse", {})),
